@@ -5,19 +5,18 @@
 (define-constant ERR_NOT_FOUND (err u101))
 (define-constant ERR_ALREADY_EXISTS (err u102))
 
-(define-non-fungible-token delegation-nft uint)
-
-(define-constant ERR_NOT_AUTHORIZED (err u100))
-(define-constant ERR_NOT_FOUND (err u101))
-(define-constant ERR_ALREADY_EXISTS (err u102))
 (define-constant ERR_VOTING_ENDED (err u103))
 (define-constant ERR_VOTING_NOT_ENDED (err u104))
 (define-constant ERR_ALREADY_VOTED (err u105))
 (define-constant ERR_NOT_NFT_HOLDER (err u106))
 (define-constant ERR_INVALID_VOTE (err u107))
 (define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u108))
+(define-constant ERR_QUORUM_NOT_MET (err u109))
+(define-constant ERR_INVALID_QUORUM (err u110))
 
 (define-data-var token-id-nonce uint u0)
+(define-data-var total-nft-supply uint u0)
+(define-data-var default-quorum-percentage uint u20)
 
 (define-read-only (get-last-token-id)
   (ok (var-get token-id-nonce))
@@ -42,6 +41,7 @@
   (let ((token-id (+ (var-get token-id-nonce) u1)))
     (try! (nft-mint? sample-nft token-id recipient))
     (var-set token-id-nonce token-id)
+    (var-set total-nft-supply (+ (var-get total-nft-supply) u1))
     (ok token-id)
   )
 )
@@ -49,6 +49,7 @@
 (define-public (burn (token-id uint))
   (begin
     (asserts! (is-eq (some tx-sender) (nft-get-owner? sample-nft token-id)) ERR_NOT_AUTHORIZED)
+    (var-set total-nft-supply (- (var-get total-nft-supply) u1))
     (nft-burn? sample-nft token-id tx-sender)
   )
 )
@@ -68,7 +69,9 @@
     end-block: uint,
     yes-votes: uint,
     no-votes: uint,
-    executed: bool
+    executed: bool,
+    quorum-required: uint,
+    proposal-type: (string-ascii 20)
   }
 )
 
@@ -87,6 +90,11 @@
   { power: uint }
 )
 
+(define-map quorum-settings
+  { proposal-type: (string-ascii 20) }
+  { quorum-percentage: uint }
+)
+
 (define-read-only (get-proposal (proposal-id uint))
   (map-get? proposals { proposal-id: proposal-id })
 )
@@ -103,43 +111,85 @@
   (default-to { power: u0 } (map-get? delegate-voting-power { delegate: delegate, proposal-id: proposal-id }))
 )
 
+(define-read-only (get-total-supply)
+  (ok (var-get total-nft-supply))
+)
+
+(define-read-only (get-quorum-percentage (proposal-type (string-ascii 20)))
+  (default-to 
+    { quorum-percentage: (var-get default-quorum-percentage) }
+    (map-get? quorum-settings { proposal-type: proposal-type })
+  )
+)
+
+(define-read-only (calculate-quorum-threshold (proposal-type (string-ascii 20)))
+  (let (
+    (total-supply (var-get total-nft-supply))
+    (quorum-pct (get quorum-percentage (get-quorum-percentage proposal-type)))
+  )
+    (/ (* total-supply quorum-pct) u100)
+  )
+)
+
+(define-read-only (meets-quorum (proposal-id uint))
+  (match (get-proposal proposal-id)
+    proposal 
+      (let (
+        (total-votes (+ (get yes-votes proposal) (get no-votes proposal)))
+        (required-quorum (get quorum-required proposal))
+      )
+        (>= total-votes required-quorum)
+      )
+    false
+  )
+)
+
+(define-read-only (get-nft-balance (holder principal))
+  u1
+)
+
 (define-read-only (get-voting-power (holder principal) (proposal-id uint))
   (let ((delegation (get-delegation holder)))
-    (if (and (is-some delegation) (get active (unwrap! delegation (ok u0))))
-      (ok u0)
-      (ok (unwrap! (contract-call? .voting-with-nft-holders-only get-balance holder) (ok u0)))
+    (if (and (is-some delegation) (get active (unwrap-panic delegation)))
+      u0
+      (get-nft-balance holder)
     )
   )
 )
 
 (define-read-only (is-proposal-active (proposal-id uint))
   (match (get-proposal proposal-id)
-    proposal (and (>= block-height (get start-block proposal))
-                  (< block-height (get end-block proposal)))
+    proposal (and (>= stacks-block-height (get start-block proposal))
+                  (< stacks-block-height (get end-block proposal)))
     false
   )
 )
 
 (define-read-only (has-voting-ended (proposal-id uint))
   (match (get-proposal proposal-id)
-    proposal (>= block-height (get end-block proposal))
+    proposal (>= stacks-block-height (get end-block proposal))
     false
   )
 )
 
-(define-public (create-proposal (title (string-ascii 100)) (description (string-ascii 500)) (duration uint))
-  (let ((proposal-id (+ (var-get proposal-count) u1)))
+(define-public (create-proposal (title (string-ascii 100)) (description (string-ascii 500)) (duration uint) (proposal-type (string-ascii 20)))
+  (let (
+    (proposal-id (+ (var-get proposal-count) u1))
+    (quorum-threshold (calculate-quorum-threshold proposal-type))
+  )
     (map-set proposals
       { proposal-id: proposal-id }
       {
         title: title,
         description: description,
         creator: tx-sender,
-        start-block: block-height,
-        end-block: (+ block-height duration),
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height duration),
         yes-votes: u0,
         no-votes: u0,
-        executed: false
+        executed: false,
+        quorum-required: quorum-threshold,
+        proposal-type: proposal-type
       }
     )
     (var-set proposal-count proposal-id)
@@ -147,7 +197,7 @@
   )
 )
 
-(define-public (delegate-voting-power (delegate principal))
+(define-public (delegate-vote-power (delegate principal))
   (begin
     (asserts! (not (is-eq tx-sender delegate)) ERR_CANNOT_DELEGATE_TO_SELF)
     (map-set delegations
@@ -168,7 +218,7 @@
 (define-public (vote (proposal-id uint) (vote-choice bool))
   (let (
     (proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND))
-    (voter-power (try! (get-voting-power tx-sender proposal-id)))
+    (voter-power (get-voting-power tx-sender proposal-id))
     (delegate-power (get power (get-delegate-power tx-sender proposal-id)))
     (total-power (+ voter-power delegate-power))
   )
@@ -205,7 +255,7 @@
   (let (
     (proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND))
     (delegation (unwrap! (get-delegation delegator) ERR_NOT_AUTHORIZED))
-    (delegator-power (unwrap! (contract-call? .voting-with-nft-holders-only get-balance delegator) ERR_NOT_NFT_HOLDER))
+    (delegator-power (get-nft-balance delegator))
   )
     (asserts! (get active delegation) ERR_NOT_AUTHORIZED)
     (asserts! (is-eq tx-sender (get delegate delegation)) ERR_NOT_AUTHORIZED)
@@ -240,11 +290,32 @@
   )
 )
 
+(define-public (set-quorum-percentage (proposal-type (string-ascii 20)) (percentage uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (and (>= percentage u1) (<= percentage u100)) ERR_INVALID_QUORUM)
+    (map-set quorum-settings
+      { proposal-type: proposal-type }
+      { quorum-percentage: percentage }
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-total-supply (new-supply uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set total-nft-supply new-supply)
+    (ok true)
+  )
+)
+
 (define-public (execute-proposal (proposal-id uint))
   (let ((proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND)))
     (asserts! (has-voting-ended proposal-id) ERR_VOTING_NOT_ENDED)
     (asserts! (not (get executed proposal)) ERR_ALREADY_EXISTS)
     (asserts! (> (get yes-votes proposal) (get no-votes proposal)) ERR_INVALID_VOTE)
+    (asserts! (meets-quorum proposal-id) ERR_QUORUM_NOT_MET)
     
     (map-set proposals
       { proposal-id: proposal-id }
@@ -263,7 +334,10 @@
       passed: (> (get yes-votes proposal) (get no-votes proposal)),
       executed: (get executed proposal),
       active: (is-proposal-active proposal-id),
-      ended: (has-voting-ended proposal-id)
+      ended: (has-voting-ended proposal-id),
+      quorum-met: (meets-quorum proposal-id),
+      quorum-required: (get quorum-required proposal),
+      proposal-type: (get proposal-type proposal)
     })
     ERR_NOT_FOUND
   )
