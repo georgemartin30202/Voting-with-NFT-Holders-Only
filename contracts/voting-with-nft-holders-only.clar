@@ -13,10 +13,13 @@
 (define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u108))
 (define-constant ERR_QUORUM_NOT_MET (err u109))
 (define-constant ERR_INVALID_QUORUM (err u110))
+(define-constant ERR_EXECUTION_LOCKED (err u111))
+(define-constant ERR_INVALID_TIMELOCK (err u112))
 
 (define-data-var token-id-nonce uint u0)
 (define-data-var total-nft-supply uint u0)
 (define-data-var default-quorum-percentage uint u20)
+(define-data-var default-timelock-delay uint u1440)
 
 (define-read-only (get-last-token-id)
   (ok (var-get token-id-nonce))
@@ -71,7 +74,9 @@
     no-votes: uint,
     executed: bool,
     quorum-required: uint,
-    proposal-type: (string-ascii 20)
+    proposal-type: (string-ascii 20),
+    execution-delay: uint,
+    executable-at: uint
   }
 )
 
@@ -93,6 +98,11 @@
 (define-map quorum-settings
   { proposal-type: (string-ascii 20) }
   { quorum-percentage: uint }
+)
+
+(define-map timelock-settings
+  { proposal-type: (string-ascii 20) }
+  { delay-blocks: uint }
 )
 
 (define-read-only (get-proposal (proposal-id uint))
@@ -144,6 +154,20 @@
   )
 )
 
+(define-read-only (get-timelock-delay (proposal-type (string-ascii 20)))
+  (default-to 
+    { delay-blocks: (var-get default-timelock-delay) }
+    (map-get? timelock-settings { proposal-type: proposal-type })
+  )
+)
+
+(define-read-only (is-execution-ready (proposal-id uint))
+  (match (get-proposal proposal-id)
+    proposal (>= stacks-block-height (get executable-at proposal))
+    false
+  )
+)
+
 (define-read-only (get-nft-balance (holder principal))
   u1
 )
@@ -176,6 +200,8 @@
   (let (
     (proposal-id (+ (var-get proposal-count) u1))
     (quorum-threshold (calculate-quorum-threshold proposal-type))
+    (execution-delay (get delay-blocks (get-timelock-delay proposal-type)))
+    (end-block (+ stacks-block-height duration))
   )
     (map-set proposals
       { proposal-id: proposal-id }
@@ -184,12 +210,14 @@
         description: description,
         creator: tx-sender,
         start-block: stacks-block-height,
-        end-block: (+ stacks-block-height duration),
+        end-block: end-block,
         yes-votes: u0,
         no-votes: u0,
         executed: false,
         quorum-required: quorum-threshold,
-        proposal-type: proposal-type
+        proposal-type: proposal-type,
+        execution-delay: execution-delay,
+        executable-at: (+ end-block execution-delay)
       }
     )
     (var-set proposal-count proposal-id)
@@ -310,12 +338,25 @@
   )
 )
 
+(define-public (set-timelock-delay (proposal-type (string-ascii 20)) (delay-blocks uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> delay-blocks u0) ERR_INVALID_TIMELOCK)
+    (map-set timelock-settings
+      { proposal-type: proposal-type }
+      { delay-blocks: delay-blocks }
+    )
+    (ok true)
+  )
+)
+
 (define-public (execute-proposal (proposal-id uint))
   (let ((proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND)))
     (asserts! (has-voting-ended proposal-id) ERR_VOTING_NOT_ENDED)
     (asserts! (not (get executed proposal)) ERR_ALREADY_EXISTS)
     (asserts! (> (get yes-votes proposal) (get no-votes proposal)) ERR_INVALID_VOTE)
     (asserts! (meets-quorum proposal-id) ERR_QUORUM_NOT_MET)
+    (asserts! (is-execution-ready proposal-id) ERR_EXECUTION_LOCKED)
     
     (map-set proposals
       { proposal-id: proposal-id }
@@ -337,7 +378,10 @@
       ended: (has-voting-ended proposal-id),
       quorum-met: (meets-quorum proposal-id),
       quorum-required: (get quorum-required proposal),
-      proposal-type: (get proposal-type proposal)
+      proposal-type: (get proposal-type proposal),
+      execution-delay: (get execution-delay proposal),
+      executable-at: (get executable-at proposal),
+      execution-ready: (is-execution-ready proposal-id)
     })
     ERR_NOT_FOUND
   )
