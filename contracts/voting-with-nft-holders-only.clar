@@ -15,6 +15,8 @@
 (define-constant ERR_INVALID_QUORUM (err u110))
 (define-constant ERR_EXECUTION_LOCKED (err u111))
 (define-constant ERR_INVALID_TIMELOCK (err u112))
+(define-constant ERR_PROPOSAL_CANCELLED (err u113))
+(define-constant ERR_CANNOT_CANCEL (err u114))
 
 (define-data-var token-id-nonce uint u0)
 (define-data-var total-nft-supply uint u0)
@@ -76,7 +78,8 @@
     quorum-required: uint,
     proposal-type: (string-ascii 20),
     execution-delay: uint,
-    executable-at: uint
+    executable-at: uint,
+    cancelled: bool
   }
 )
 
@@ -103,6 +106,11 @@
 (define-map timelock-settings
   { proposal-type: (string-ascii 20) }
   { delay-blocks: uint }
+)
+
+(define-map cancellation-records
+  { proposal-id: uint }
+  { cancelled-by: principal, cancelled-at: uint, reason: (string-ascii 200) }
 )
 
 (define-read-only (get-proposal (proposal-id uint))
@@ -168,6 +176,32 @@
   )
 )
 
+(define-read-only (is-cancelled (proposal-id uint))
+  (match (get-proposal proposal-id)
+    proposal (get cancelled proposal)
+    false
+  )
+)
+
+(define-read-only (get-cancellation-record (proposal-id uint))
+  (map-get? cancellation-records { proposal-id: proposal-id })
+)
+
+(define-read-only (can-cancel-proposal (proposal-id uint) (caller principal))
+  (match (get-proposal proposal-id)
+    proposal 
+      (and
+        (not (get cancelled proposal))
+        (not (get executed proposal))
+        (or
+          (is-eq caller (get creator proposal))
+          (is-eq caller CONTRACT_OWNER)
+        )
+      )
+    false
+  )
+)
+
 (define-read-only (get-nft-balance (holder principal))
   u1
 )
@@ -217,7 +251,8 @@
         quorum-required: quorum-threshold,
         proposal-type: proposal-type,
         execution-delay: execution-delay,
-        executable-at: (+ end-block execution-delay)
+        executable-at: (+ end-block execution-delay),
+        cancelled: false
       }
     )
     (var-set proposal-count proposal-id)
@@ -250,6 +285,7 @@
     (delegate-power (get power (get-delegate-power tx-sender proposal-id)))
     (total-power (+ voter-power delegate-power))
   )
+    (asserts! (not (get cancelled proposal)) ERR_PROPOSAL_CANCELLED)
     (asserts! (> total-power u0) ERR_NOT_NFT_HOLDER)
     (asserts! (is-proposal-active proposal-id) ERR_VOTING_ENDED)
     (asserts! (is-none (get-vote proposal-id tx-sender)) ERR_ALREADY_VOTED)
@@ -350,8 +386,27 @@
   )
 )
 
+(define-public (cancel-proposal (proposal-id uint) (reason (string-ascii 200)))
+  (let ((proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND)))
+    (asserts! (can-cancel-proposal proposal-id tx-sender) ERR_CANNOT_CANCEL)
+    
+    (map-set proposals
+      { proposal-id: proposal-id }
+      (merge proposal { cancelled: true })
+    )
+    
+    (map-set cancellation-records
+      { proposal-id: proposal-id }
+      { cancelled-by: tx-sender, cancelled-at: stacks-block-height, reason: reason }
+    )
+    
+    (ok true)
+  )
+)
+
 (define-public (execute-proposal (proposal-id uint))
   (let ((proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND)))
+    (asserts! (not (get cancelled proposal)) ERR_PROPOSAL_CANCELLED)
     (asserts! (has-voting-ended proposal-id) ERR_VOTING_NOT_ENDED)
     (asserts! (not (get executed proposal)) ERR_ALREADY_EXISTS)
     (asserts! (> (get yes-votes proposal) (get no-votes proposal)) ERR_INVALID_VOTE)
@@ -381,7 +436,8 @@
       proposal-type: (get proposal-type proposal),
       execution-delay: (get execution-delay proposal),
       executable-at: (get executable-at proposal),
-      execution-ready: (is-execution-ready proposal-id)
+      execution-ready: (is-execution-ready proposal-id),
+      cancelled: (get cancelled proposal)
     })
     ERR_NOT_FOUND
   )
