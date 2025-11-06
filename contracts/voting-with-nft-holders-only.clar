@@ -17,11 +17,13 @@
 (define-constant ERR_INVALID_TIMELOCK (err u112))
 (define-constant ERR_PROPOSAL_CANCELLED (err u113))
 (define-constant ERR_CANNOT_CANCEL (err u114))
+(define-constant ERR_CONTRACT_PAUSED (err u115))
 
 (define-data-var token-id-nonce uint u0)
 (define-data-var total-nft-supply uint u0)
 (define-data-var default-quorum-percentage uint u20)
 (define-data-var default-timelock-delay uint u1440)
+(define-data-var voting-paused bool false)
 
 (define-read-only (get-last-token-id)
   (ok (var-get token-id-nonce))
@@ -133,6 +135,10 @@
   (ok (var-get total-nft-supply))
 )
 
+(define-read-only (is-paused)
+  (var-get voting-paused)
+)
+
 (define-read-only (get-quorum-percentage (proposal-type (string-ascii 20)))
   (default-to 
     { quorum-percentage: (var-get default-quorum-percentage) }
@@ -237,6 +243,7 @@
     (execution-delay (get delay-blocks (get-timelock-delay proposal-type)))
     (end-block (+ stacks-block-height duration))
   )
+    (asserts! (not (var-get voting-paused)) ERR_CONTRACT_PAUSED)
     (map-set proposals
       { proposal-id: proposal-id }
       {
@@ -285,6 +292,7 @@
     (delegate-power (get power (get-delegate-power tx-sender proposal-id)))
     (total-power (+ voter-power delegate-power))
   )
+    (asserts! (not (var-get voting-paused)) ERR_CONTRACT_PAUSED)
     (asserts! (not (get cancelled proposal)) ERR_PROPOSAL_CANCELLED)
     (asserts! (> total-power u0) ERR_NOT_NFT_HOLDER)
     (asserts! (is-proposal-active proposal-id) ERR_VOTING_ENDED)
@@ -321,6 +329,7 @@
     (delegation (unwrap! (get-delegation delegator) ERR_NOT_AUTHORIZED))
     (delegator-power (get-nft-balance delegator))
   )
+    (asserts! (not (var-get voting-paused)) ERR_CONTRACT_PAUSED)
     (asserts! (get active delegation) ERR_NOT_AUTHORIZED)
     (asserts! (is-eq tx-sender (get delegate delegation)) ERR_NOT_AUTHORIZED)
     (asserts! (> delegator-power u0) ERR_NOT_NFT_HOLDER)
@@ -374,6 +383,14 @@
   )
 )
 
+(define-public (set-paused (paused bool))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set voting-paused paused)
+    (ok true)
+  )
+)
+
 (define-public (set-timelock-delay (proposal-type (string-ascii 20)) (delay-blocks uint))
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
@@ -406,6 +423,7 @@
 
 (define-public (execute-proposal (proposal-id uint))
   (let ((proposal (unwrap! (get-proposal proposal-id) ERR_NOT_FOUND)))
+    (asserts! (not (var-get voting-paused)) ERR_CONTRACT_PAUSED)
     (asserts! (not (get cancelled proposal)) ERR_PROPOSAL_CANCELLED)
     (asserts! (has-voting-ended proposal-id) ERR_VOTING_NOT_ENDED)
     (asserts! (not (get executed proposal)) ERR_ALREADY_EXISTS)
